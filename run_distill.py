@@ -25,6 +25,14 @@ same Z (no column slicing, no second scaling). "auto" turns PCA on only where a 
 node is cheaper than the mean raw node (dense datasets), and leaves sparse ones raw.
 This replaces run_distill_with_feat_select.py / feature_select.py.
 
+Node clustering (--task clustering | both, default classification; --method ours only):
+DiffClus is trained on the condensed graph without labels, its encoder embeds the FULL graph,
+K-means is fitted on the condensed embeddings and predicts the full-graph ones. ACC / NMI /
+ARI / F1 are computed on all original nodes, over --clus_seeds. Needs the DiffClus repo
+(--diffclus_dir, default ./DiffClus), e.g.
+
+    python run_distill.py --dataset cora --target_size_frac 0.005 --task clustering
+
 NOTE (faithfulness): BONSAI's main.py builds ONE model and reuses it for all 5 runs, so
 later runs continue from earlier weights. We replicate that by default; use --fresh_model
 for independent runs (do this for every method when you report numbers).
@@ -115,6 +123,75 @@ def evaluate(merged_data, data, splits, scaler, dataset, nepochs, nruns, tag, fr
     return acc, float(np.sqrt(var / nruns))
 
 
+def clustering_inputs(merged_data, data, scaler, is_saint, x_full=None):
+    r"""(condensed features, full-graph features) for DiffClus, preprocessed the same way on both
+    sides: the reduced Z as is, else BONSAI's StandardScaler on SAINT datasets, else DiffClus's
+    row normalisation. Call it before evaluate(), which overwrites merged_data.x and data.x."""
+    import torch
+
+    if x_full is not None:
+        x_c, x_f = merged_data.x, x_full
+    elif is_saint:
+        x_c, x_f = scaler(merged_data.x.cpu().numpy()), data.x_normed
+    else:                                               # = PyG's NormalizeFeatures for x >= 0
+        x_c, x_f = (x / x.sum(1, keepdim=True).clamp(min=1.0) for x in (merged_data.x, data.x))
+    return tuple(torch.as_tensor(x, dtype=torch.float32) for x in (x_c, x_f))
+
+
+def evaluate_diffclus(x_c, edge_index_c, x_f, adj, y, dataset, seeds, epochs_p1=1000, epochs_p2=500,
+                      pool="auto", device="cpu"):
+    r"""Train DiffClus on the condensed graph (x_c, edge_index_c), cluster the full graph (x_f, adj).
+
+    y (all original labels) is used only for the number of clusters and the final metrics.
+    The full-graph pass runs on CPU with a sparse matrix product, so it scales to large graphs."""
+    import torch
+    from torch_geometric.data import Data
+    from torch_geometric.utils import to_undirected
+    from configs.hpo_best_params import get_params       # DiffClus
+    from diffclus.evaluate import evaluate_transfer
+    from diffclus.model import gcn_norm_csr
+    from diffclus.pool import build_approx_pool, build_exact_pool
+    from diffclus.train import train_diffclus
+
+    hp, tuned = get_params(dataset)
+    if not tuned:
+        print(f"NOTE: DiffClus hyperparameters for {dataset} are untuned placeholders.")
+    y = np.asarray(y).reshape(-1)
+    n_clusters, n_c = len(np.unique(y)), x_c.shape[0]
+    if n_c < n_clusters:
+        raise ValueError(f"The condensed graph has {n_c} nodes, fewer than the {n_clusters} clusters.")
+    g = Data(x=x_c, edge_index=to_undirected(edge_index_c, num_nodes=n_c)).to(device)
+    g.num_classes = n_clusters
+
+    if pool == "auto":
+        pool = "exact" if n_c <= 30_000 else "approx"
+    build = {"exact": build_exact_pool, "approx": build_approx_pool}[pool]
+    cand = build(g.x, g.edge_index, n_c, device, alpha=hp["ppr_alpha"], k_hops=hp["ppr_hops"],
+                 knn_k=min(hp["knn_k"], n_c - 1))
+
+    A = clean_adj(adj)
+    adj_norm = gcn_norm_csr(A.maximum(A.T))
+    train_hp = {k: v for k, v in hp.items() if k not in ("ppr_alpha", "ppr_hops", "knn_k")}
+    runs = []
+    for seed in seeds:
+        t = time.perf_counter()
+        emb_c, model = train_diffclus(g, cand, seed, n_layers=2, epochs_p1=epochs_p1, epochs_p2=epochs_p2,
+                                      device=device, return_model=True, **train_hp)
+        t_train = time.perf_counter() - t
+        emb_f = model.cpu().embed_adj(x_f, adj_norm)
+        m, _ = evaluate_transfer(emb_c, emb_f, y, n_clusters, seed)
+        runs.append({"seed": seed, **{k: float(v) for k, v in m.items()}, "train_s": t_train})
+        print(f"  [diffclus] seed {seed}: " + "  ".join(f"{k.upper()} {100 * v:.2f}" for k, v in m.items())
+              + f"   ({t_train:.0f}s training)")
+    res = {"method": "diffclus", "n_clusters": n_clusters, "n_train_nodes": int(n_c), "pool": pool,
+           "epochs": [epochs_p1, epochs_p2], "hyperparameters_tuned": tuned, "hyperparameters": hp,
+           "runs": runs}
+    for k in ("acc", "nmi", "ari", "f1"):
+        v = np.array([r[k] for r in runs])
+        res[k], res[k + "_std"] = float(v.mean()), float(v.std())
+    return res
+
+
 def load_saved(path):
     r"""Load a file written by run_distill (needs weights_only=False: it holds a PyG Data + numpy)."""
     import torch
@@ -148,6 +225,15 @@ def main():
     ap.add_argument("--nepochs", default=100, type=int)
     ap.add_argument("--nruns", default=5, type=int)
     ap.add_argument("--fresh_model", action="store_true")
+    ap.add_argument("--task", default="classification", choices=["classification", "clustering", "both"],
+                    help="downstream task(s) to evaluate the condensed graph on")
+    ap.add_argument("--diffclus_dir", default="DiffClus", help="[clustering] root of the DiffClus repo")
+    ap.add_argument("--clus_seeds", default="0,1,2", help="[clustering] comma list of DiffClus seeds")
+    ap.add_argument("--clus_epochs_p1", default=1000, type=int)
+    ap.add_argument("--clus_epochs_p2", default=500, type=int)
+    ap.add_argument("--clus_pool", default="auto", choices=["auto", "exact", "approx"],
+                    help="[clustering] candidate pool; auto = exact up to 30k condensed nodes")
+    ap.add_argument("--clus_device", default="auto", help="[clustering] auto | cpu | cuda")
     ap.add_argument("--no_train", action="store_true")
     ap.add_argument("--fast_loader", action="store_true",
                     help="CSR-based replacement for BONSAI's load_saint_dataset (auto-on for reddit, mag240m, ogbn-products)")
@@ -170,9 +256,20 @@ def main():
                                ("pca_max_dim", int, 256), ("pca_fit", str, "all")]:
         ap.add_argument(f"--{name}", type=typ, default=default)
     ap.add_argument("--connect", action="store_true")
+    ap.add_argument("--tree_s_aware", action="store_true",
+                    help="ablation: already-selected nodes do not use up k_ppr tree slots")
     args = ap.parse_args()
     if args.budget not in ("consistent", "bonsai"):
         ap.error("--budget must be 'consistent' or 'bonsai'")
+    classify = args.task in ("classification", "both") and not args.no_train
+    cluster = args.task in ("clustering", "both") and not args.no_train
+    if cluster:                                         # fail before the distillation, not after it
+        if args.method != "ours":
+            ap.error("--task clustering is only set up for --method ours")
+        if not (Path(args.diffclus_dir) / "diffclus" / "train.py").exists():
+            ap.error(f"DiffClus not found in {args.diffclus_dir!r}; set --diffclus_dir")
+        clus_seeds = [int(s) for s in args.clus_seeds.split(",")]
+        sys.path.insert(0, args.diffclus_dir)
     sys.path.insert(0, args.bonsai_dir)
 
     import main as _bm                                  # BONSAI's main.py (needs its deps)
@@ -187,6 +284,7 @@ def main():
 
     cfg = pl.Config(**{k: getattr(args, k) for k in pl.Config.__dataclass_fields__ if hasattr(args, k)})
     cfg.connect = args.connect
+    cfg.tree_s_aware = args.tree_s_aware
     print(f"== {args.method} | {args.dataset} | frac={args.target_size_frac}")
 
     prescale = scaler if args.dataset in _bm.SAINT_DATASETS else None   # BONSAI's StandardScaler
@@ -263,14 +361,31 @@ def main():
         save_path = save_dir / f"{args.dataset}-{tag}.pt"
         torch.save(saved, save_path)
         print(f"saved distilled graph -> {save_path}")
-    if not args.no_train:
+    Path(args.out).mkdir(exist_ok=True)
+
+    def write_report():
+        with open(Path(args.out) / f"{args.dataset}_{tag}.json", "w") as f:
+            json.dump(report, f, indent=1, default=float)
+
+    if cluster:
+        clus_x = clustering_inputs(merged, data, scaler, args.dataset in _bm.SAINT_DATASETS, x_full)
+    if classify:
         acc, std = evaluate(merged, data, splits, scaler, args.dataset, args.nepochs, args.nruns, tag,
                             args.fresh_model, x_full=x_full)
         report.update(acc=acc, std=std)
         print(rf"accuracy: {acc * 100:.2f} \pm {std * 100:.2f}")
-    Path(args.out).mkdir(exist_ok=True)
-    with open(Path(args.out) / f"{args.dataset}_{tag}.json", "w") as f:
-        json.dump(report, f, indent=1, default=float)
+        write_report()
+    if cluster:
+        import torch
+        device = args.clus_device
+        if device == "auto":
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        res = evaluate_diffclus(clus_x[0], merged.edge_index, clus_x[1], adj, data.y, args.dataset, clus_seeds,
+                                args.clus_epochs_p1, args.clus_epochs_p2, args.clus_pool, device)
+        report["clustering"] = res
+        print("clustering: " + "   ".join(rf"{k.upper()} {100 * res[k]:.2f} \pm {100 * res[k + '_std']:.2f}"
+                                          for k in ("acc", "nmi", "ari", "f1")))
+    write_report()
 
 
 if __name__ == "__main__":
