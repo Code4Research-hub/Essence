@@ -49,6 +49,7 @@ from scipy.sparse import coo_array
 import pipeline_ablation as pa
 from assemble import to_pyg
 from budget import FULL_DTYPE
+from ensure_datasets import ensure_dataset
 from run_distill import get_splits, evaluate, route_saint
 
 # ----------------------------------------------------------------------------- named ablations
@@ -264,6 +265,8 @@ def main():
             r = json.loads(line)
             done.add((r["dataset"], r["frac"], r["budget"], r["seed"], r["ablation"], r["method"]))
 
+    for dataset in datasets:                              # before any run, so a failed download shows at once
+        ensure_dataset(dataset, args.root)
     sys.path.insert(0, args.bonsai_dir)
     import main as bm                                     # BONSAI's main.py
     for dataset in datasets:

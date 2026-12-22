@@ -340,7 +340,8 @@ def main():
     ap.add_argument("--results", default="results_ablation",
                     help="results folder or .jsonl file(s), comma separated (default results_ablation)")
     ap.add_argument("--out", default="ablation_tables.pdf")
-    ap.add_argument("--csv", default=None, help="also write the aggregated table as CSV")
+    ap.add_argument("--csv", nargs="?", const="ablation_tables.csv", default=None,
+                    help="also write the aggregated table as CSV (default name ablation_tables.csv)")
     args = ap.parse_args()
     recs = load(args.results)
     if not recs:

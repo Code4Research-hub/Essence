@@ -8,8 +8,9 @@ Put this file and our modules next to BONSAI's main.py (or pass --bonsai_dir) an
     python run_distill.py --dataset cora --target_size_frac 0.004 --no_train     # distill only
     python run_distill.py --dataset ogbn-arxiv --target_size_frac 0.01 --reduce pca --pca_dim 64
     python run_distill.py --dataset reddit --target_size_frac 0.005 --reduce rp      # JL baseline
-    python prepare_products.py --root datasets          # once, then:
     python run_distill.py --dataset ogbn-products --target_size_frac 0.005
+
+Datasets missing from --root are downloaded and prepared on first use (ensure_datasets.py).
 
 Budget (--budget, default consistent): "consistent" = frac * C(V) (nnz-based features, undirected
 edges, the same accounting the ledger uses); "bonsai" = frac * size_full / 2 (BONSAI's dense
@@ -54,6 +55,7 @@ import pipeline as pl
 from assemble import assemble, to_pyg
 from budget import Ledger, audit_ints, full_graph_ints, size, target_ints, node_costs, FULL_DTYPE
 from ranking import clean_adj
+from ensure_datasets import ensure_dataset
 from fast_saint_loader import _norm_adj
 import baselines as bl
 
@@ -272,6 +274,7 @@ def main():
         sys.path.insert(0, args.diffclus_dir)
     sys.path.insert(0, args.bonsai_dir)
 
+    ensure_dataset(args.dataset, args.root)             # downloads it if it isn't in --root yet
     import main as _bm                                  # BONSAI's main.py (needs its deps)
     route_saint(_bm, args.dataset, args.fast_loader)
     ds = _bm.load_dataset(args.dataset, root=args.root)
