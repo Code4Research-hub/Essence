@@ -259,7 +259,13 @@ class CFTree:
     def __init__(self, d: int, branching: int, max_leaf_entries: int, T2: float, grow: float = 1.3):
         self.d, self.B, self.M, self.T2 = d, branching, max_leaf_entries, float(T2)
         self.grow = float(grow)
-        maxn = 4 * (self.M + self.B) // max(self.B // 2, 1) + 16
+        # Worst case for the number of nodes, reached when every split leaves one side with a single
+        # entry: a level of c nodes needs at most c - (B - 1) nodes above it. (The arrays below are
+        # zero pages until used, so the slack costs no memory.)
+        maxn, c = 16, self.M + 2
+        while c > 0:
+            maxn += c + 1
+            c -= max(self.B - 1, 1)
         self.nn = np.zeros(maxn, np.int64)
         self.leaf = np.ones(maxn, np.bool_)
         self.par = -np.ones(maxn, np.int64)

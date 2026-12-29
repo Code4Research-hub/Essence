@@ -5,7 +5,9 @@ Put this file next to pipeline_ablation.py, run_distill_ablation.py, ensure_data
 other Essence modules, then run e.g.
 
     python runtime_scaling.py --datasets ogbn-arxiv --root /tmp/datasets
-    python runtime_scaling.py --datasets ogbn-arxiv --sizes 0.1,0.18,0.32,0.56,1,2,4     # 4 = 4 copies
+    python runtime_scaling.py --datasets ogbn-products --frac_ratio 0.005 --repeats 1 --root /tmp/datasets
+    python runtime_scaling.py --datasets ogbn-products --sizes 0.1,0.25,0.5,1,1.65 --frac_ratio 0.005 ...   # to 100M
+    python runtime_scaling.py ... --resume                                # after an interruption
     python runtime_scaling.py --plot_only                                 # redo tables and figure
 
 What is held fixed, so that only n and m change (the setting of the complexity theorem):
@@ -15,9 +17,9 @@ What is held fixed, so that only n and m change (the setting of the complexity t
     --max_clusters).
   * number of clusters: BIRCH's k depends on the insertion order. On ogbn-arxiv, with the same cap,
     one seed gives k = 242 and another k = 1, and the run takes 5 s or 1.5 s. The theorem holds k
-    fixed, so a run counts only if k >= --min_k_share * cap (default 0.6). Otherwise the next
-    selection seed is tried, up to --max_tries. The choice looks at k only, never at the time.
-    Runs left out stay in runs.jsonl with "counted": false. --min_k_share 0 counts every run.
+    fixed, so each timed run uses the first selection seed with k >= --min_k_share * cap (default
+    0.6), out of at most --max_tries. The seeds are screened before the timed run, by k only. The k
+    of every screened seed is kept in runs.jsonl ("tried_k"). --min_k_share 0 switches this off.
   * connectors are off.
 
 Budget modes (--budget_modes, default both):
@@ -27,8 +29,9 @@ Budget modes (--budget_modes, default both):
           The default is 5%, because at 1% the smallest graph gets so few nodes that the cluster
           cap drops to 25 and BIRCH returns a single cluster.
 
-Sizes (--sizes): a value f <= 1 is a subgraph with f*n nodes, a whole number c > 1 is c disjoint
-copies of the full graph (n and m grow exactly c times, and the degrees do not change).
+Sizes (--sizes): a value f <= 1 is a subgraph with f*n nodes. Above 1, disjoint copies of the full
+graph are added, the last one possibly partial (1.56 = the full graph plus a 56% subgraph). Copies
+keep the degrees but repeat the structure, so sizes up to 1 are the stronger evidence.
 Subgraphs (--sample):
   community  (default) union of whole communities found by label propagation. The average degree
              stays close to the full graph's, so n and m grow together.
@@ -40,7 +43,7 @@ interleaved, and one discarded warm-up run per dataset absorbs Numba's compilati
 thread by default (--threads), because multi-threading speeds up large inputs more than small ones.
 
 Outputs in --out (default results_scaling/):
-  runs.jsonl            one line per run, with the time of every stage
+  runs.jsonl            one line per run, with the time of every stage and the peak memory
   summary.csv           medians per size
   slopes.csv            log-log slopes with 95% confidence intervals, per stage
   scaling_<dataset>.png the figure
@@ -70,6 +73,7 @@ import gc
 import io
 import json
 import platform
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -87,6 +91,7 @@ from run_distill import get_splits
 from run_distill_ablation import RUNNER_DEFAULTS
 
 DATASETS = ("ogbn-arxiv", "flickr", "reddit", "ogbn-products")
+LARGE = ("ogbn-products",)
 
 # pipeline step -> stage of the paper's cost table. "assemble" is the output step.
 STAGES = {"Feature reduction": ("reduce",), "Propagation": ("wl",), "Clustering": ("birch", "cluster"),
@@ -123,31 +128,70 @@ def _label_propagation(indptr, indices, order, cap, sweeps):
     return lab
 
 
+def _disjoint_union(mats) -> sp.csr_matrix:
+    r"""Block-diagonal CSR, filled in place (scipy's block_diag goes through COO and needs far more memory)."""
+    n, nnz = sum(a.shape[0] for a in mats), sum(a.nnz for a in mats)
+    dt = np.int32 if max(n, nnz) < 2**31 - 1 else np.int64
+    indptr, indices = np.zeros(n + 1, dt), np.empty(nnz, dt)
+    i = e = 0
+    for a in mats:
+        indptr[i + 1:i + a.shape[0] + 1] = a.indptr[1:].astype(dt) + dt(e)
+        indices[e:e + a.nnz] = a.indices
+        indices[e:e + a.nnz] += dt(i)
+        i, e = i + a.shape[0], e + a.nnz
+    return sp.csr_matrix((np.ones(nnz, np.float32), indices, indptr), shape=(n, n))
+
+
+def _scale(x, mu, sd, chunk: int = 200_000) -> np.ndarray:
+    out = np.empty(x.shape, np.float32)                   # by chunks: no float64 copy of the features
+    for i in range(0, len(x), chunk):
+        out[i:i + chunk] = (x[i:i + chunk] - mu) / sd
+    return out
+
+
 class GraphFamily:
     r"""Graphs of any relative size built from one dataset (features unscaled, A clean and symmetric)."""
 
     def __init__(self, name: str, root: str, sample: str):
-        adj, self.x, _, (train, _, _) = load_arrays(name, root)
-        adj = clean_adj(adj)
-        self.A = clean_adj(adj.maximum(adj.T))
+        self.on_disk = name in LARGE
+        if self.on_disk:                                  # stored symmetric: skip the transpose and labels
+            self.x = np.load(f"{root}/{name}/feats.npy", mmap_mode="r")
+            train = np.asarray(json.loads(Path(f"{root}/{name}/role.json").read_text())["tr"])
+            self.A = self._to_disk(clean_adj(sp.load_npz(f"{root}/{name}/adj_full.npz")))
+        else:
+            adj, self.x, _, (train, _, _) = load_arrays(name, root)
+            adj = clean_adj(adj)
+            self.A = clean_adj(adj.maximum(adj.T))
         self.n = self.A.shape[0]
         self.sample = sample
         mu, sd = self.x[train].mean(0, dtype=np.float64), self.x[train].std(0, dtype=np.float64)
         sd[sd == 0] = 1.0
         # BONSAI's StandardScaler (fitted on the dataset's own training nodes), applied in the reduce step
-        self.scaler = lambda x: ((x - mu) / sd).astype(np.float32)
+        self.scaler = lambda x: _scale(x, mu, sd)
         if sample == "community":
             order = np.random.default_rng(0).permutation(self.n)
             lab = _label_propagation(self.A.indptr, self.A.indices, order, max(1, self.n // 20), 10)
             self.community = np.unique(lab, return_inverse=True)[1]
 
+    def _to_disk(self, A):
+        r"""The same matrix backed by temporary files, so the source graph takes no memory of its own
+        while a larger or smaller graph is being timed. get() always returns arrays in memory."""
+        self._tmp = tempfile.TemporaryDirectory(prefix="runtime_scaling-")
+        arrays = []
+        for k in ("data", "indices", "indptr"):
+            np.save(f"{self._tmp.name}/{k}.npy", getattr(A, k))
+            arrays.append(np.load(f"{self._tmp.name}/{k}.npy", mmap_mode="r"))
+        return sp.csr_matrix(tuple(arrays), shape=A.shape, copy=False)
+
     def get(self, f: float, seed: int):
         r"""(x, A) at relative size f."""
         if f > 1:
-            c = int(f)
-            return np.tile(self.x, (c, 1)), sp.block_diag([self.A] * c, format="csr")
+            parts = [(self.x, self.A)] * int(f)
+            if f > int(f):
+                parts.append(self.get(f - int(f), seed))
+            return np.concatenate([p[0] for p in parts]), _disjoint_union([p[1] for p in parts])
         if f == 1:
-            return self.x, self.A
+            return (np.array(self.x), self.A.copy()) if self.on_disk else (self.x, self.A)
         rng = np.random.default_rng(1000 + seed)
         if self.sample == "node":
             order = rng.permutation(self.n)
@@ -167,6 +211,38 @@ class _CountingBuilder(pa.PPRTreeBuilder):
         return super().build(*a, **k)
 
 
+def _reset_peak() -> None:
+    r"""Restart the kernel's peak-memory counter (Linux). Where that is not allowed, the peak is the
+    largest so far in the process."""
+    with contextlib.suppress(OSError):
+        Path("/proc/self/clear_refs").write_text("5")
+
+
+def _peak_gb() -> float:
+    try:
+        line = next(q for q in Path("/proc/self/status").read_text().splitlines() if q.startswith("VmHWM"))
+        return int(line.split()[1]) / 1e6
+    except (OSError, StopIteration):
+        return pa._rss_gb()
+
+
+def screen_seeds(x, A, dataset, cfg, prescale, seeds, min_k):
+    r"""First seed whose BIRCH clustering has k >= min_k (else the one with the largest k), and the k of
+    every seed tried. Same calls as steps 0-2 of pa.distill, not timed."""
+    pool = np.asarray(get_splits(x.shape[0])["train"])
+    xs = pa.reduce_step(x, cfg, node_costs(x, dataset), pool, prescale)[0]
+    z = pa.wl_aggregate(xs, A, h=cfg.h, norm=cfg.norm)[pool]
+    del xs
+    tried = {}
+    for seed in seeds:
+        kmax = int(max(2, min(cfg.max_clusters, len(pool) // 2)))
+        tried[seed] = pa.birch_cluster(z, max_clusters=kmax, branching=cfg.branching, seed=seed,
+                                       stats=cfg.stats, n0=cfg.n0).k
+        if tried[seed] >= min_k:
+            break
+    return max(tried, key=tried.get), tried
+
+
 def timed_run(x, A, dataset, target, cfg, prescale) -> dict:
     n, d = x.shape
     m_dir = int(A.nnz)
@@ -174,6 +250,7 @@ def timed_run(x, A, dataset, target, cfg, prescale) -> dict:
     _CountingBuilder.grown = 0
     pa.PPRTreeBuilder = _CountingBuilder
     gc.collect()
+    _reset_peak()
     with contextlib.redirect_stdout(io.StringIO()):       # assemble() prints
         rep = pa.distill(x, A, get_splits(n)["train"], dataset, frac, m_dir, cfg=cfg, verbose=False,
                          prescale=prescale)["report"]
@@ -185,7 +262,7 @@ def timed_run(x, A, dataset, target, cfg, prescale) -> dict:
             "ints": rep["ints"], "target_ge_whole": rep["target_ge_whole"], "n_selected": rep["n_selected"],
             "n_roots": rep["n_roots"], "trees_grown": _CountingBuilder.grown, "k_clusters": rep["k_clusters"],
             "max_clusters": cfg.max_clusters, "reduction": rep["reduction_note"],
-            "peak_rss_gb": rep["peak_rss_gb"], "total_s": rep["time_total_s"], "stages_s": stages}
+            "peak_rss_gb": _peak_gb(), "total_s": rep["time_total_s"], "stages_s": stages}
 
 
 # ------------------------------------------------------------------ the experiment
@@ -225,42 +302,50 @@ def run_dataset(args, dataset: str, sizes, log: Path) -> None:
         plans[mode] = args.max_clusters or max_clusters_rule(nodes0)
         print(f"   {mode} budget: cluster cap {plans[mode]} at every size")
 
-    def one(f, mode, rep, seed):
+    def one(f, mode, rep, screen=True):
         x, A = fam.get(f, rep)
         target = full_budget if mode == "fixed" else int(args.frac_ratio * dense_ints(fam, f, dataset, A.nnz))
-        cfg = pa.AblConfig(**base, seed=seed)
+        cfg = pa.AblConfig(**base, seed=rep)
         cfg.max_clusters = plans[mode]
-        return timed_run(x, A, dataset, target, cfg, fam.scaler)
+        tried = {}
+        if screen and args.min_k_share > 0:
+            seeds = [rep + i * args.repeats for i in range(args.max_tries)]
+            cfg.seed, tried = screen_seeds(x, A, dataset, cfg, fam.scaler, seeds, args.min_k_share * plans[mode])
+        r = timed_run(x, A, dataset, target, cfg, fam.scaler)
+        assert not tried or r["k_clusters"] == tried[cfg.seed], (r["k_clusters"], tried)
+        return {"seed": cfg.seed, "tried_k": tried, **r}
 
-    print("   warm-up run (discarded)")
-    one(min(sizes), args.budget_modes[0], 0, 0)
+    settings = lambda mode: {"frac": args.frac_fixed if mode == "fixed" else args.frac_ratio, "sample": args.sample,
+                             "width": base["pca_dim"] or d, "threads": args.threads, "max_clusters": plans[mode]}
+    done = set()
+    for r in (json.loads(q) for q in log.open()) if log.exists() else ():
+        if r["dataset"] == dataset and r["budget_mode"] in plans:
+            old = {k: r[k] for k in settings(r["budget_mode"])}
+            if old != settings(r["budget_mode"]):         # never mix two experiments in one fit
+                sys.exit(f"{log} was made with other settings: {old} instead of {settings(r['budget_mode'])}")
+            done.add((r["repeat"], r["f"], r["budget_mode"]))
+    if done:
+        print(f"   {len(done)} runs already in {log}")
+    print("   warm-up run (discarded)", flush=True)
+    one(min(sizes), args.budget_modes[0], 0, screen=False)
     for rep in range(args.repeats):
         for f in sizes:
             for mode in args.budget_modes:
-                tried = []
-                for i in range(args.max_tries):
-                    r = one(f, mode, rep, rep + i * args.repeats)
-                    r = {"dataset": dataset, "budget_mode": mode, "f": f, "repeat": rep,
-                         "seed": rep + i * args.repeats, "counted": False,
-                         "frac": args.frac_fixed if mode == "fixed" else args.frac_ratio,
-                         "sample": args.sample, "width": base["pca_dim"] or d, "threads": args.threads,
-                         "cpu": platform.processor() or platform.machine(), **r}
-                    tried.append(r)
-                    ok = r["k_clusters"] >= args.min_k_share * plans[mode]
-                    print(f"   rep {rep}  size {f:<5g} {mode:<5}  n {r['n']:>9,}  m {r['m']:>11,}  "
-                          f"|S| {r['n_selected']:>6,}  R {r['trees_grown']:>6,}  k {r['k_clusters']:>3}  "
-                          f"{r['total_s']:8.2f} s{'' if ok else '   (k too small, next seed)'}", flush=True)
-                    if ok:
-                        break
-                else:
-                    r = max(tried, key=lambda q: q["k_clusters"])
-                    print(f"   WARNING: no seed reached k >= {args.min_k_share:g} * cap; counting k = {r['k_clusters']}")
+                if (rep, f, mode) in done:
+                    continue
+                r = one(f, mode, rep)
+                r = {"dataset": dataset, "budget_mode": mode, "f": f, "repeat": rep,
+                     **settings(mode), "cpu": platform.processor() or platform.machine(), **r}
+                with log.open("a") as fh:
+                    fh.write(json.dumps(r) + "\n")
+                print(f"   rep {rep}  size {f:<5g} {mode:<5}  n {r['n']:>9,}  m {r['m']:>11,}  "
+                      f"|S| {r['n_selected']:>6,}  R {r['trees_grown']:>7,}  k {r['k_clusters']:>3} "
+                      f"(seed {len(r['tried_k']) or 1})  {r['total_s']:8.2f} s  {r['peak_rss_gb']:5.1f} GB", flush=True)
+                if r["k_clusters"] < args.min_k_share * plans[mode]:
+                    print(f"   WARNING: none of {len(r['tried_k'])} seeds reached k >= {args.min_k_share:g} * cap")
                 if r["target_ge_whole"]:
                     print("   WARNING: the budget is not smaller than this graph; use a smaller --frac_fixed "
                           "or --frac_ratio")
-                r["counted"] = True
-                with log.open("a") as fh:
-                    fh.writelines(json.dumps(q) + "\n" for q in tried)
 
 
 # ------------------------------------------------------------------ summary
@@ -275,8 +360,7 @@ def loglog_slope(x, t):
 
 
 def summarize(out: Path) -> None:
-    every = [json.loads(s) for s in (out / "runs.jsonl").open()]
-    runs = [r for r in every if r["counted"]]
+    runs = [json.loads(s) for s in (out / "runs.jsonl").open()]
     summary, slopes = [], []
     for ds in dict.fromkeys(r["dataset"] for r in runs):
         by_mode = {}
@@ -288,7 +372,7 @@ def summarize(out: Path) -> None:
                 med = lambda key: float(np.median([key(r) for r in g]))
                 p = {"dataset": ds, "budget_mode": mode, "size": f, "runs": len(g),
                      **{k: med(lambda r: r[k]) for k in ("n", "m", "avg_degree", "max_degree", "n_selected",
-                                                         "trees_grown", "k_clusters", "total_s")},
+                                                         "trees_grown", "k_clusters", "peak_rss_gb", "total_s")},
                      "min_s": min(r["total_s"] for r in g), "max_s": max(r["total_s"] for r in g),
                      **{s: med(lambda r: r["stages_s"][s]) for s in STAGES}}
                 pts.append(p)
@@ -296,8 +380,8 @@ def summarize(out: Path) -> None:
             by_mode[mode] = (rs, pts)
             print(f"\n{ds}, {mode} budget: log-log slope [95% CI]")
             print("   clusters found, by size: " + ", ".join(f"{p['size']:g}: {p['k_clusters']:.0f}" for p in pts))
-            left = sum(r["dataset"] == ds and r["budget_mode"] == mode and not r["counted"] for r in every)
-            print(f"   runs counted: {len(rs)}, left out because BIRCH found too few clusters: {left}")
+            low = sum(max(0, len(r["tried_k"]) - 1) for r in rs)
+            print(f"   runs: {len(rs)}; seeds skipped because BIRCH found too few clusters: {low}")
             print(f"   {'stage':<22}{'against n + m':>24}{'against n':>24}   share of time at the largest size")
             for s in ["Total", *STAGES]:
                 y = [r["total_s"] if s == "Total" else r["stages_s"][s] for r in rs]
@@ -366,7 +450,7 @@ def main():
     csv = lambda t: (lambda s: [t(v) for v in s.split(",") if v.strip()])
     ap.add_argument("--datasets", type=csv(str), default=["ogbn-arxiv"], help=f"comma list from {DATASETS}")
     ap.add_argument("--sizes", type=csv(float), default=[0.1, 0.18, 0.32, 0.56, 1.0],
-                    help="comma list of relative sizes: fractions, or whole numbers > 1 for copies")
+                    help="comma list of sizes relative to the dataset; above 1 adds copies")
     ap.add_argument("--frac_fixed", type=float, default=0.005,
                     help="fixed budget, as a ratio of the FULL graph (BONSAI's budget formula)")
     ap.add_argument("--frac_ratio", type=float, default=0.05, help="ratio budget, as a ratio of EACH graph")
@@ -378,11 +462,12 @@ def main():
     ap.add_argument("--pca_dim", type=int, default=None, help="default: 95%% energy on the full graph")
     ap.add_argument("--max_clusters", type=int, default=None)
     ap.add_argument("--min_k_share", type=float, default=0.6, help="smallest k / cap for a run to count")
-    ap.add_argument("--max_tries", type=int, default=12, help="selection seeds tried per run to reach it")
+    ap.add_argument("--max_tries", type=int, default=12, help="selection seeds screened per run to reach it")
     ap.add_argument("--h_tree", type=int, default=RUNNER_DEFAULTS["h_tree"])
     ap.add_argument("--k_ppr", type=int, default=RUNNER_DEFAULTS["k_ppr"])
     ap.add_argument("--root", default="datasets")
     ap.add_argument("--out", default="results_scaling")
+    ap.add_argument("--resume", action="store_true", help="keep the runs in --out and do only the missing ones")
     ap.add_argument("--plot_only", action="store_true", help="tables and figure from an existing runs.jsonl")
     args = ap.parse_args()
     for name in args.datasets:
@@ -394,15 +479,15 @@ def main():
     if set(args.budget_modes) - {"fixed", "ratio"}:
         ap.error("--budget_modes takes fixed and/or ratio")
     sizes = sorted(set(args.sizes))
-    if len(sizes) < 3 or sizes[0] <= 0 or any(f > 1 and f != int(f) for f in sizes):
-        ap.error("--sizes needs at least three values: fractions in (0, 1] or whole numbers above 1")
+    if len(sizes) < 3 or sizes[0] <= 0:
+        ap.error("--sizes needs at least three values above 0")
 
     out = Path(args.out)
     log = out / "runs.jsonl"
     if not args.plot_only:
         out.mkdir(parents=True, exist_ok=True)
-        if log.exists():                                  # never mix two experiments in one fit
-            ap.error(f"{log} already exists: choose another --out, or use --plot_only")
+        if log.exists() and not args.resume:
+            ap.error(f"{log} already exists: choose another --out, or use --resume or --plot_only")
         for name in args.datasets:
             run_dataset(args, name, sizes, log)
     summarize(out)
